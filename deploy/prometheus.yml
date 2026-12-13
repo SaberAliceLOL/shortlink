@@ -1,0 +1,22 @@
+global:
+  scrape_interval: 15s
+  evaluation_interval: 15s
+  external_labels:
+    monitor: shortlink
+
+rule_files:
+  - /etc/prometheus/alerts.yml
+
+scrape_configs:
+  # 应用指标：每个 worker 一个 instance，Prometheus 侧自动聚合
+  - job_name: shortlink-app
+    metrics_path: /metrics
+    static_configs:
+      - targets: ["app:8000"]
+        labels:
+          service: shortlink
+
+  # Prometheus 自监控：确认采集链路本身是健康的
+  - job_name: prometheus
+    static_configs:
+      - targets: ["localhost:9090"]

@@ -20,6 +20,7 @@ dependencies = [
     "pymysql[rsa]>=1.1",
     "locust>=2.48.0",
     "celery>=5.7.0",
+    "prometheus-client>=0.26.0",
 ]
 
 [dependency-groups]

@@ -150,6 +150,62 @@ services:
         limits:
           memory: 100M
 
+  # ---- Week 7：可观测性栈 ------------------------------------------------
+  # Prometheus 拉取 app 的 /metrics。用 pull 而不是 push：
+  # 应用不需要知道监控系统在哪，挂了也不会因为"推不上去"而受影响。
+  prometheus:
+    image: prom/prometheus:v2.55.0
+    container_name: shortlink-prod-prometheus
+    restart: unless-stopped
+    volumes:
+      - ./deploy/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./deploy/alerts.yml:/etc/prometheus/alerts.yml:ro
+      - prometheus-data:/prometheus
+    # 不映射公网端口：只给 Grafana 通过容器网络访问。
+    # 需要本地看时用 `docker compose exec prometheus wget -qO- localhost:9090`。
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      # 2C 小机器：保留 7 天，别把磁盘吃满
+      - --storage.tsdb.retention.time=7d
+      - --web.enable-lifecycle
+    logging: *default-logging
+    depends_on:
+      - app
+    deploy:
+      resources:
+        limits:
+          memory: 300M
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    container_name: shortlink-prod-grafana
+    restart: unless-stopped
+    environment:
+      # 管理员密码走 .env.prod（GRAFANA_ADMIN_PASSWORD），默认只读看板
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+      GF_SERVER_ROOT_URL: "%(protocol)s://%(domain)s/grafana/"
+      # 匿名只读：把看板截图给面试官看时不需要登录
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: "Viewer"
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./deploy/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./deploy/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    # 只在本机回环暴露 3000：Grafana 不做公网入口，
+    # 看板通过 SSH 隧道访问（ssh -L 3000:localhost:3000）。
+    # 暴露公网意味着要多维护一套认证，而它只给一个人看。
+    ports:
+      - "127.0.0.1:3000:3000"
+    logging: *default-logging
+    depends_on:
+      - prometheus
+    deploy:
+      resources:
+        limits:
+          memory: 200M
+
   nginx:
     image: nginx:1.27-alpine
     container_name: shortlink-prod-nginx
@@ -173,3 +229,5 @@ services:
 volumes:
   mysql-data:
   redis-data:
+  prometheus-data:
+  grafana-data:

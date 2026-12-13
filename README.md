@@ -23,7 +23,7 @@ curl -X POST http://101.200.80.105/api/shorten \
 - [x] Week 3-4：Redis 缓存与三种缓存异常治理 → [技术笔记](docs/cache.md)
 - [x] Week 5：压测与优化（Locust + py-spy + 多级缓存）→ [压测笔记](docs/bench.md)
 - [x] Week 6：异步统计与批量聚合 → [统计笔记](docs/stats.md)
-- [ ] Week 7：Prometheus + Grafana 可观测性
+- [x] Week 7：可观测性（Prometheus / Grafana / 结构化日志 / 告警）→ [可观测性笔记](docs/observability.md)
 - [ ] Week 8：测试、CI、README 终稿
 
 ## 快速开始
@@ -71,7 +71,34 @@ docker load -i ~/shortlink-app.tar
 | `GET /{code}` | 短码 302 跳转 + 进程内计数（后台每 5s 批量落库） |
 | `GET /api/stats/{code}` | 单链访问统计（读 `url_stat` 聚合表，含 5s 级延迟） |
 | `GET /health` | 健康检查（供容器探针用） |
-| `GET /internal/cache-stats` | 缓存命中率 / 回源次数 / 熔断状态 / 过滤器拒绝数（进程内计数，Week 7 交给 Prometheus） |
+| `GET /metrics` | Prometheus 抓取端点（**公网拒绝**，仅容器网络内可达） |
+
+## 可观测性
+
+`deploy.sh` 默认连监控栈一起起（`WITH_MONITORING=0` 可关）：
+
+- **Prometheus**（不映射端口）：15s 抓取 `/metrics`，保留 7 天
+- **Grafana**（仅 `127.0.0.1:3000`）：7 个面板——QPS / 延迟分位 / 缓存分层 /
+  回源与穿透 / 熔断状态 / 统计积压 / 命中率
+- **告警** 7 条，每条带 runbook（见 `deploy/alerts.yml`）
+
+```bash
+# 看看板（Grafana 不暴露公网，走 SSH 隧道）
+ssh -L 3000:localhost:3000 shortlink-server   # 然后浏览器开 http://localhost:3000
+
+# 直接查指标
+docker compose -f docker-compose.prod.yml exec prometheus \
+  wget -qO- 'http://127.0.0.1:9090/api/v1/query?query=up'
+```
+
+日志是单行 JSON（`APP_ENV=prod`），带 `request_id` 与 `client_ip`：
+
+```bash
+docker logs shortlink-prod-app --tail 100 | grep '"level": "ERROR"'
+# 按 request_id 串起一次请求的全链路（客户端报障时用这个）
+docker logs shortlink-prod-app --tail 1000 | grep 'a1b2c3d4e5f6a7b8'
+```
+| `GET /internal/cache-stats` | 缓存命中率 / 回源次数 / 熔断状态 / 过滤器拒绝数（单进程视图，主口径见 `/metrics`） |
 
 ## 设计决策记录（为什么这么选）
 
@@ -104,6 +131,11 @@ docker load -i ~/shortlink-app.tar
 | 23 | 跳转用 302 不用 301 | 301 被浏览器永久缓存，第二次访问起不再回来，统计从第二次起全丢。短链要统计就必须 302 |
 | 24 | XFF 从右往左扫取第一个非内网 IP | XFF 最左值客户端可伪造（Nginx 只在末尾追加）。取第一个是教科书级错误；从右扫才能拿到我们自己的代理链追加的可信值 |
 | 25 | Celery 之外还要进程内调度器 | Celery worker 与 uvicorn 是不同进程，内存缓冲不共享。Web 进程攒的计数必须自己 flush，Celery 只负责清理与二次保险 |
+| 26 | 指标用 Histogram 而非 Summary | Summary 在每进程内算分位，多 worker 无法合并（各算各的 P99）；Histogram 的桶可跨实例求和，Prometheus 侧才算得出真 P99 |
+| 27 | 指标标签只用有界维度 | `code` 当标签会产生 62^7 量级的时间序列（cardinality explosion），Prometheus 内存直接爆；`route` 用模板 `/{code}` |
+| 28 | request_id 走 ContextVar 而非参数 | 第三方库（SQLAlchemy/redis）传不进参数；ContextVar 按协程隔离，并发请求不串 ID；上游有 ID 就复用，并回传响应头 |
+| 29 | Grafana 只绑回环、Prometheus 不映射端口 | 一个人用的面板不值得维护第二套认证与 TLS；2C 机器资源花在服务上。看板走 SSH 隧道 |
+| 30 | 告警只报结果不报原因 | 不报 CPU（报错误率/延迟），因为 CPU 高的后果必然是那些指标。低命中率告警带流量条件，避免冷启动误报 |
 
 ## 部署踩坑记录（都是真实事故，面试可直接讲）
 
@@ -223,6 +255,8 @@ shortlink/
 │   ├── api/shortlink.py          #   两个核心接口：生成 + 302 跳转（只管 HTTP 形状）
 │   ├── core/config.py            #   Pydantic Settings：缓存/连接池/守卫全部可配
 │   ├── core/deps.py              #   依赖注入：engine / session / redis / idgen / service
+│   ├── core/metrics.py           #   Prometheus 指标定义（Histogram + 有界标签）
+│   ├── core/logging.py           #   JSON 日志 + request_id 中间件（ContextVar）
 │   ├── models/url_map.py         #   短码主表（code 用 utf8mb4_bin）
 │   ├── models/segment_alloc.py   #   号段分配表
 │   ├── schemas/shortlink.py      #   请求/响应模型（Pydantic 校验）
@@ -246,9 +280,12 @@ shortlink/
 ├── scripts/bench_stats.py        #   三种统计形态对照（同步/Redis/内存聚合）
 ├── scripts/locustfile.py         #   Locust 压测（Zipf 热点分布、多场景）
 ├── scripts/seed_bench.py         #   压测数据准备（可复现的热点结构）
-├── tests/                        # 140 个测试（缓存/穿透/L1/统计/编排/接口，SQLite+fakeredis 替身）
-├── deploy/nginx.conf             # 反代、gzip、XFF 透传、keepalive
-├── scripts/deploy.sh             # 服务器幂等部署（支持 SKIP_BUILD=1）
+├── tests/                        # 157 个测试（缓存/穿透/L1/统计/可观测性/编排/接口）
+├── deploy/nginx.conf             # 反代、gzip、XFF 透传、keepalive、/metrics 拒绝公网
+├── deploy/prometheus.yml         # 抓取配置（15s 间隔，7 天保留）
+├── deploy/alerts.yml             # 7 条告警规则（每条带 runbook）
+├── deploy/grafana/               # 数据源/看板 provisioning + 7 面板看板 JSON
+├── scripts/deploy.sh             # 服务器幂等部署（支持 SKIP_BUILD=1 / WITH_MONITORING=0）
 ├── Dockerfile                    # 多阶段构建，非 root uid 10001，内置 HEALTHCHECK
 ├── docker-compose.yml            # 本地开发：MySQL + Redis（映射 3306/6379）
 ├── docker-compose.prod.yml       # 生产：app + worker + beat + MySQL + Redis + Nginx
@@ -260,6 +297,7 @@ shortlink/
 ├── docs/cache.md                 # 缓存层技术笔记（三种异常 + 实测数据）
 ├── docs/bench.md                 # 压测与优化笔记（Locust + py-spy + 连接池）
 ├── docs/stats.md                 # 异步统计笔记（批量聚合 + XFF + 302）
+├── docs/observability.md         # 可观测性笔记（Histogram vs Summary / 告警设计）
 ├── docs/weekly/                  # 每周周报（含卡点与面试素材）
 └── pyproject.toml                # 依赖、ruff/black/mypy/pytest 配置
 ```

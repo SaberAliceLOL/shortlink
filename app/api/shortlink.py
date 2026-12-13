@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import get_settings
 from app.core.deps import get_db, get_idgen, get_shortlink_service
+from app.core.metrics import REDIRECTS, SHORTEN_CREATED
 from app.schemas.shortlink import ShortenRequest, ShortenResponse
 from app.services.base62 import is_valid_code
 from app.services.client_ip import client_ip_from_xff
@@ -60,6 +61,7 @@ async def shorten(
 
     settings = get_settings()
     short_url = f"http://{settings.public_host}/{code}"
+    SHORTEN_CREATED.inc()
     return ShortenResponse(code=code, short_url=short_url, long_url=url)
 
 
@@ -107,6 +109,7 @@ async def redirect(
     # 用 is_valid_code 而不是 code.isalnum()：后者对 Unicode 数字/字母也返回 True
     # （"１２３"、"café"），这些字符进不了 Base62，白跑一趟存储。
     if not is_valid_code(code):
+        REDIRECTS.labels(result="invalid").inc()
         raise HTTPException(status_code=404, detail="not found")
 
     # 不注入 db 依赖：py-spy 火焰图显示 Session.__init__ + IdentityMap.__init__
@@ -115,6 +118,7 @@ async def redirect(
     # 典型的"依赖注入惯用法"给"热路径"让路的取舍。
     url = await service.resolve(code)
     if url is None:
+        REDIRECTS.labels(result="not_found").inc()
         raise HTTPException(status_code=404, detail="not found")
 
     # 埋点：Week 6 起不再 1:1 写 Redis（那是序列化 + 网络往返），
@@ -125,4 +129,5 @@ async def redirect(
         request.client.host if request.client else None,
     )
     service.record_hit(code, client_ip=ip)
+    REDIRECTS.labels(result="ok").inc()
     return RedirectResponse(url=url, status_code=status.HTTP_302_FOUND)

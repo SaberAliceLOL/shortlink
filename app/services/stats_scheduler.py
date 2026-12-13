@@ -28,6 +28,7 @@ import asyncio
 import logging
 from contextlib import suppress
 
+from app.core.metrics import STATS_FLUSH_FAILURES, STATS_FLUSHES, STATS_PENDING_CODES
 from app.services.hit_counter import BatchWriter
 
 logger = logging.getLogger(__name__)
@@ -83,6 +84,11 @@ class StatsFlusher:
             if written:
                 self.flushes += 1
                 self.total_written += written
+                STATS_FLUSHES.inc()
+            elif self._writer.last_error is not None:
+                STATS_FLUSH_FAILURES.inc()
+            # 缓冲积压量：持续升高 = flush 跟不上（DB 可能有问题）
+            STATS_PENDING_CODES.set(self._writer.counter.pending_codes)
             return written
 
     async def _loop(self) -> None:

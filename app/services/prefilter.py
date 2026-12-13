@@ -30,6 +30,7 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.core.config import Settings
+from app.core.metrics import PREFILTER_REJECTIONS
 from app.services.base62 import decode
 
 logger = logging.getLogger(__name__)
@@ -130,6 +131,7 @@ class WatermarkPrefilter:
             return False  # 格式由路由层先校验，这里兜底放行
         if numeric > threshold:
             self.rejected += 1
+            PREFILTER_REJECTIONS.labels(strategy="watermark").inc()
             return True
         return False
 
@@ -254,6 +256,7 @@ class BloomFilter:
             return False
         if not all(bits):
             self.rejected += 1
+            PREFILTER_REJECTIONS.labels(strategy="bloom").inc()
             return True
         return False  # 全部为 1：可能存在（布隆有假阳性）
 

@@ -1,0 +1,101 @@
+# 告警规则：只写"看到就必须动手"的，不写"知道了但不会动"的。
+#
+# 每条告警都回答三个问题：
+#   1. 现象是什么（expr）
+#   2. 多久算严重（for）
+#   3. 报警之后该做什么（annotations.runbook）
+# 没有第 3 条的告警等于噪音。
+
+groups:
+  - name: shortlink-availability
+    rules:
+      - alert: ShortLinkDown
+        expr: up{job="shortlink-app"} == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "短链服务不可达（{{ $labels.instance }}）"
+          description: "Prometheus 连续 1 分钟抓不到 /metrics。先看容器是否存活、进程是否 OOM。"
+          runbook: "docker ps | docker logs shortlink-prod-app --tail 200"
+
+      - alert: HighErrorRate
+        expr: |
+          sum(rate(shortlink_http_requests_total{status=~"5.."}[5m]))
+            / sum(rate(shortlink_http_requests_total[5m])) > 0.01
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "5xx 错误率超过 1%"
+          description: "当前错误率 {{ $value | humanizePercentage }}。检查 app 日志里的 StackTrace。"
+          runbook: "grep '\"level\": \"ERROR\"' 应用日志 | tail -50"
+
+  - name: shortlink-latency
+    rules:
+      - alert: RedirectP99TooHigh
+        expr: |
+          histogram_quantile(0.99,
+            sum(rate(shortlink_redirect_latency_seconds_bucket[5m])) by (le)
+          ) > 0.5
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "跳转 P99 超过 500ms"
+          description: "当前 P99 {{ $value }}s。先看缓存命中率是否下降、DB 回源是否上升。"
+          runbook: "查 shortlink_cache_lookups_total 分层命中率；查 shortlink_db_loads_total 速率"
+
+  - name: shortlink-cache
+    rules:
+      - alert: CacheBreakerOpen
+        expr: shortlink_cache_breaker_open == 1
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "缓存熔断打开——Redis 故障中"
+          description: "所有请求正在降级直查 MySQL。服务可用但 DB 压力回到无缓存水平。"
+          runbook: "检查 Redis 容器与网络；redis-cli ping"
+
+      - alert: CacheHitRateLow
+        # 命中率低于 80% 且有一定流量才报警（冷启动期不算）
+        expr: |
+          (
+            sum(rate(shortlink_cache_lookups_total{result="hit"}[5m]))
+              + sum(rate(shortlink_cache_lookups_total{result="stale"}[5m]))
+          ) / sum(rate(shortlink_cache_lookups_total[5m])) < 0.8
+          and
+          sum(rate(shortlink_cache_lookups_total[5m])) > 10
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "缓存命中率低于 80%"
+          description: "当前命中率 {{ $value | humanizePercentage }}。可能是 TTL 配太短、热送被驱逐、或流量模型变了。"
+          runbook: "看 shortlink_db_loads_total 是否同步升高；检查 Redis maxmemory 与 evicted_keys"
+
+  - name: shortlink-stats
+    rules:
+      - alert: StatsBacklogGrowing
+        # 缓冲中待落库的短码数持续 > 5000：flush 跟不上，DB 可能有问题。
+        # 这是"队列积压"的等价指标——用缓冲深度而不是队列长度，
+        # 因为本项目没有消息队列，缓冲就是队列。
+        expr: shortlink_stats_pending_codes > 5000
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "统计缓冲积压超过 5000 个短码"
+          description: "当前积压 {{ $value }}。flush 可能失败或 DB 变慢；检查 shortlink_stats_flush_failures_total。"
+          runbook: "查应用日志的'访问统计落库失败'；查 MySQL 连接池与慢查询"
+
+      - alert: StatsFlushFailing
+        expr: increase(shortlink_stats_flush_failures_total[10m]) > 3
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "统计落库连续失败"
+          description: "10 分钟内失败 {{ $value }} 次。数据会还回缓冲重试，但持续失败会丢 kill 时的数据。"
+          runbook: "查 MySQL 可用性；确认 url_stat 表存在"

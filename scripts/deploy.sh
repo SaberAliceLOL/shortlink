@@ -46,8 +46,8 @@ docker run --rm \
     shortlink-app:latest \
     alembic upgrade head
 
-echo "==> 5/5 启动应用与 Nginx"
-$COMPOSE up -d app nginx
+echo "==> 5/5 启动应用、Celery 与 Nginx"
+$COMPOSE up -d app worker beat nginx
 
 echo "==> 容器状态"
 $COMPOSE ps
@@ -62,5 +62,27 @@ CODE=$(curl -fsS -X POST http://127.0.0.1/api/shorten \
 echo "    generated code: ${CODE}"
 curl -fsS -o /dev/null -w "    redirect status: %{http_code} -> %{redirect_url}\n" \
     "http://127.0.0.1/${CODE}"
+# /metrics 从公网必须被拒绝（Nginx 里显式 deny），容器内可达
+curl -s -o /dev/null -w "    /metrics via nginx: %{http_code} (expect 403)\n" \
+    "http://127.0.0.1/metrics"
+
+echo "==> 启动可观测性栈（Prometheus + Grafana，可选）"
+if [[ "${WITH_MONITORING:-1}" == "1" ]]; then
+    $COMPOSE up -d prometheus grafana
+    # 等 Prometheus 起来后确认抓取目标是 up 的
+    for i in $(seq 1 20); do
+        if docker exec shortlink-prod-prometheus \
+            wget -qO- 'http://127.0.0.1:9090/api/v1/query?query=up%7Bjob%3D%22shortlink-app%22%7D' \
+            2>/dev/null | grep -q '"1"'; then
+            echo "    Prometheus 抓取正常（up=1）"
+            break
+        fi
+        sleep 3
+    done
+    echo "    Grafana 仅监听回环，看板请开 SSH 隧道："
+    echo "      ssh -L 3000:localhost:3000 <server>  然后 http://localhost:3000"
+else
+    echo "    已跳过（WITH_MONITORING=0）"
+fi
 
 echo "==> 部署完成"

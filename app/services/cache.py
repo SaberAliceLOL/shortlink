@@ -34,6 +34,7 @@ from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
 from app.core.config import CacheStrategy, Settings
+from app.core.metrics import CACHE_BREAKER_OPEN, CACHE_LOOKUPS, DB_LOADS
 from app.services.local_lru import LocalLRUCache
 
 logger = logging.getLogger(__name__)
@@ -112,6 +113,7 @@ class CircuitBreaker:
             return False
         if time.monotonic() - self._opened_at >= self._cooldown:
             self._opened_at = None  # 冷却结束，放一个请求去探活
+            CACHE_BREAKER_OPEN.set(0)
             return False
         return True
 
@@ -119,6 +121,10 @@ class CircuitBreaker:
         if self._opened_at is None:
             self.trips += 1
         self._opened_at = time.monotonic()
+        # Gauge 是进程级的单值：多个 ShortlinkCache 实例（测试里会出现）
+        # 会互相覆盖，但只要任一实例处于打开状态就应该报警。
+        # 生产进程只有一个实例，不存在这个歧义。
+        CACHE_BREAKER_OPEN.set(1)
 
 
 Loader = Callable[[], Awaitable[str | None]]
@@ -204,16 +210,19 @@ class ShortlinkCache:
             url = self._local.get(code)
             if url is not None:
                 self.stats.local_hits += 1
+                CACHE_LOOKUPS.labels(layer="l1", result="hit").inc()
                 return url
 
         entry = await self._read(code)
         if entry is not None:
             if entry.is_negative:
                 self.stats.negative_hits += 1
+                CACHE_LOOKUPS.labels(layer="l2", result="negative").inc()
                 return None
             if self._strategy == "logical_expire" and self._is_stale(entry):
                 # 逻辑过期：旧值立即返回，刷新丢给后台。请求不会被重建拖慢。
                 self.stats.stale_hits += 1
+                CACHE_LOOKUPS.labels(layer="l2", result="stale").inc()
                 self._spawn_refresh(code, loader)
                 return entry.url
             # 走到这里 entry.url 必非 None（负缓存已在上面返回），
@@ -222,9 +231,11 @@ class ShortlinkCache:
             if self._local is not None:
                 self._local.put(code, entry.url)
             self.stats.hits += 1
+            CACHE_LOOKUPS.labels(layer="l2", result="hit").inc()
             return entry.url
 
         self.stats.misses += 1
+        CACHE_LOOKUPS.labels(layer="l2", result="miss").inc()
         if self._strategy == "mutex":
             return await self._resolve_with_lock(code, loader)
         return await self._load_and_store(code, loader)
@@ -237,6 +248,7 @@ class ShortlinkCache:
         用错指标会把"锁生效了"读成"锁没生效"。
         """
         self.stats.db_loads += 1
+        DB_LOADS.inc()
         return await loader()
 
     async def store(self, code: str, url: str) -> None:
