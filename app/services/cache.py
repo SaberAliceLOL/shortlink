@@ -34,6 +34,7 @@ from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
 from app.core.config import CacheStrategy, Settings
+from app.services.local_lru import LocalLRUCache
 
 logger = logging.getLogger(__name__)
 
@@ -158,6 +159,19 @@ class ShortlinkCache:
         # 进程内正在刷新的短码。用来在发起任何 Redis 往返之前挡掉重复刷新
         self._inflight: set[str] = set()
 
+        # 进程内 L1（Week 5）：maxsize=0 即关闭。正结果才进 L1——
+        # 负缓存无法跨进程失效，详见 LocalLRUCache 模块注释。
+        # mono_clock 透传给 L1：测试需要控制它的 TTL 流逝。
+        lru_maxsize = settings.local_cache_maxsize
+        local: LocalLRUCache | None = None
+        if lru_maxsize > 0:
+            local = LocalLRUCache(
+                maxsize=lru_maxsize,
+                ttl_seconds=settings.local_cache_ttl_seconds,
+                mono_clock=mono_clock,
+            )
+        self._local = local
+
         # 进程内计数：热路径上不再多写一次 Redis 计数器，
         # 代价是多 worker 部署时各自统计（Week 7 用 Prometheus 汇总）
         self.stats = CacheStats()
@@ -168,13 +182,29 @@ class ShortlinkCache:
     def strategy(self) -> CacheStrategy:
         return self._strategy
 
+    @property
+    def local_cache(self) -> LocalLRUCache | None:
+        """L1 引用。maxsize=0（关闭）时为 None。观测端点用它读 L1 统计。"""
+        return self._local
+
     async def resolve(self, code: str, loader: Loader) -> str | None:
-        """返回长链；确认不存在时返回 None。loader 负责回源查库。"""
+        """返回长链；确认不存在时返回 None。loader 负责回源查库。
+
+        L1 → L2 → DB 的顺序：最便宜的在最前。L1 只存正结果（负缓存
+        无法跨进程失效，进了各 worker 内存就是正确性事故），
+        所以"确认不存在"的判定永远不能依赖 L1。
+        """
         if self._strategy == "none" and not self._enabled:
             # 完全关闭缓存：连"读一次 Redis"都不做。
             # 这必须是独立分支——如果只是把策略当 none 却仍然 GET，
             # 基线就会白拿一次缓存命中的收益，对比数字是假的。
             return await self._call_loader(loader)
+
+        if self._local is not None:
+            url = self._local.get(code)
+            if url is not None:
+                self.stats.local_hits += 1
+                return url
 
         entry = await self._read(code)
         if entry is not None:
@@ -186,6 +216,11 @@ class ShortlinkCache:
                 self.stats.stale_hits += 1
                 self._spawn_refresh(code, loader)
                 return entry.url
+            # 走到这里 entry.url 必非 None（负缓存已在上面返回），
+            # 但 mypy 推不出 is_negative 与 url 的关联，显式断言窄化
+            assert entry.url is not None
+            if self._local is not None:
+                self._local.put(code, entry.url)
             self.stats.hits += 1
             return entry.url
 
@@ -211,6 +246,9 @@ class ShortlinkCache:
         短码把负缓存打进去，等链接真的生成后，用户在负缓存 TTL 内访问会得到 404。
         所以写入路径必须主动覆盖，而不是等它自然过期。
         """
+        # 只预热 L2，不预热 L1：L1 的唯一数据来源是读路径（L2 命中或回源），
+        # 写入路径跳过 L1，否则 L1 会短路掉逻辑过期的 stale 检测——
+        # 旧值在 L1 的 TTL 里一直"合法"，后台刷新根本轮不到发生。
         await self._write(code, url, self._ttl, self._ttl_jitter)
 
     async def invalidate(self, code: str) -> None:
@@ -224,6 +262,8 @@ class ShortlinkCache:
         """
         if self.breaker.is_open:
             return
+        if self._local is not None:
+            self._local.invalidate(code)
         try:
             await self._redis.delete(URL_KEY.format(code=code))
         except (RedisError, OSError) as e:
@@ -277,6 +317,8 @@ class ShortlinkCache:
             await self._write(code, None, self._negative_ttl, self._negative_jitter)
         else:
             await self._write(code, url, self._ttl, self._ttl_jitter)
+            if self._local is not None:
+                self._local.put(code, url)
         return url
 
     def _spawn_refresh(self, code: str, loader: Loader) -> None:
@@ -322,6 +364,8 @@ class ShortlinkCache:
                 await self._write(code, None, self._negative_ttl, self._negative_jitter)
             else:
                 await self._write(code, url, self._ttl, self._ttl_jitter)
+                if self._local is not None:
+                    self._local.put(code, url)
         except Exception:  # noqa: BLE001 — 后台任务绝不能把异常漏给事件循环
             logger.exception("后台刷新缓存失败 code=%s", code)
         finally:
@@ -410,6 +454,11 @@ class CacheStats:
     stale_hits: int = 0
     negative_hits: int = 0
     misses: int = 0
+    # L1（进程内 LRU）命中数。与 hits（L2 Redis 命中）分开统计：
+    # 多级缓存的总命中率 = 1 - misses/lookups，但要回答"每一层各自
+    # 挡住了多少"，就必须分层计数——这正是"多级缓存的必要性"这个问题
+    # 需要的数据（见 README Week 5 的 Redis 重启场景）。
+    local_hits: int = 0
     # 真正调用 loader（= 查了一次库）的次数。与 misses 不同：
     # 互斥锁会把 N 个 miss 合并成 1 次 db_load，逻辑过期的刷新发生在命中之后。
     db_loads: int = 0
@@ -421,12 +470,13 @@ class CacheStats:
         self.stale_hits = 0
         self.negative_hits = 0
         self.misses = 0
+        self.local_hits = 0
         self.db_loads = 0
         self.lock_waits_exhausted = 0
 
     @property
     def lookups(self) -> int:
-        return self.hits + self.stale_hits + self.negative_hits + self.misses
+        return self.hits + self.stale_hits + self.negative_hits + self.misses + self.local_hits
 
     @property
     def hit_rate(self) -> float:

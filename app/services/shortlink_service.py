@@ -97,10 +97,15 @@ class ShortlinkService:
     def cache_stats(self) -> dict[str, object]:
         """进程内计数快照。压测脚本用它核对"这批请求里有多少真回源了"。"""
         stats = self.cache.stats
+        local = self.cache.local_cache
         return {
             "strategy": self.cache.strategy,
+            "l1_enabled": local is not None,
+            "l1_size": local.size if local is not None else 0,
+            "l1_hit_rate": local.stats.hit_rate if local is not None else None,
             "lookups": stats.lookups,
             "hits": stats.hits,
+            "local_hits": stats.local_hits,
             "stale_hits": stats.stale_hits,
             "negative_hits": stats.negative_hits,
             "misses": stats.misses,

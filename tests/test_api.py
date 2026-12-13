@@ -91,10 +91,14 @@ class TestRedirect:
         await http.get(f"/{code}", follow_redirects=False)
         await http.get(f"/{code}", follow_redirects=False)
         stats = (await http.get("/internal/cache-stats")).json()
-        # 创建时预热了缓存，所以两次读都命中，一次 DB 都没碰
+        # 创建时预热了 L2，两次读零回源；Week 5 起第一次读 L2 命中并回填 L1，
+        # 第二次读由 L1 挡住——分层计数各自 +1，总查询数与回源数的口径不变。
         assert stats["lookups"] == 2
-        assert stats["hits"] == 2
+        assert stats["hits"] == 1
+        assert stats["local_hits"] == 1
+        assert stats["l1_enabled"] is True
         assert stats["misses"] == 0
+        assert stats["db_loads"] == 0
 
 
 class TestCodeCaseSensitivity:

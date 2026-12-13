@@ -111,9 +111,14 @@ class TestThreeLevelFiltering:
         code = await _create(service, session_factory, idgen)
         async with session_factory() as db:
             await service.resolve(code, db=db)
-            first_hits = service.cache.stats.hits
+            first_total = service.cache.stats.lookups  # 第一次：L2 命中（写入已预热）
             await service.resolve(code, db=db)
-        assert service.cache.stats.hits == first_hits + 1
+        # Week 5 起有 L1：第二次读由进程内 LRU 挡住，L2 不再被碰。
+        # 断言"总查询数 +1、L1 命中 +1、回源数不变"，比盯单一计数器
+        # 更能表达多级缓存的真实行为。
+        assert service.cache.stats.lookups == first_total + 1
+        assert service.cache.stats.local_hits == 1
+        assert service.cache.stats.db_loads == 0
 
     async def test_unknown_code_within_watermark_gets_negative_cached(
         self, service: ShortlinkService, session_factory, fake_redis: FakeRedis

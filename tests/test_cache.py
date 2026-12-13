@@ -386,11 +386,13 @@ class TestStats:
         service = build_service(fake_redis, session_factory, make_settings())
         cache = service.cache
         load = loader_returning(URL)
-        await cache.resolve(CODE, load)  # miss
-        await cache.resolve(CODE, load)  # hit
-        await cache.resolve(CODE, load)  # hit
+        await cache.resolve(CODE, load)  # miss → 回源并填充 L2 与 L1
+        await cache.resolve(CODE, load)  # L1 命中（Week 5 起多级缓存改变此路径）
+        await cache.resolve(CODE, load)  # L1 命中
         assert cache.stats.misses == 1
-        assert cache.stats.hits == 2
+        assert cache.stats.local_hits == 2  # 后两次由 L1 挡住，不碰 Redis
+        # 总命中率不变：miss 1 次 / lookups 3 次。分层统计的意义就在于
+        # "每一层各自挡住了多少"说得清，而总命中率口径保持稳定。
         assert cache.stats.hit_rate == pytest.approx(0.6667, abs=1e-4)
 
     async def test_negative_hits_counted_separately(

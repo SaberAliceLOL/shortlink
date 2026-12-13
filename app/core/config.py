@@ -68,6 +68,15 @@ class Settings(BaseSettings):
     # 避免每个请求都等满一个 socket timeout
     cache_breaker_cooldown_seconds: float = 5.0
 
+    # ---- 进程内 L1（Week 5）----------------------------------------------
+    # maxsize=0 即关闭。TTL 是 L1 一致性的上界：多 worker 各持一份 L1，
+    # 互相失效做不到，只能靠过期兜底——所以必须比业务能接受的
+    # "最长不一致时间"短。短链不可变，这个约束非常宽松。
+    # 默认 5 分钟 = Redis 的默认 TTL；L1 命中本身不产生网络往返，
+    # TTL 设得激进些的收益很小，不值得为它引入"两级 TTL 怎么配"的心智负担。
+    local_cache_maxsize: int = 10_000
+    local_cache_ttl_seconds: float = 300.0
+
     # ---- 穿透前置过滤 ----------------------------------------------------
     prefilter_strategy: PrefilterStrategy = "watermark"
     # 水位（max_id）的本地刷新间隔。越短越准，越长越省的 DB 往返
