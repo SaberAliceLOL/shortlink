@@ -14,7 +14,19 @@ curl -X POST http://101.200.80.105/api/shorten \
 
 > 目标：业务极简、技术纵深足够的短链服务。核心只有两个接口，其余精力全部投入"怎么让它扛更高并发"。
 >
-> **技术栈**：Python 3.12 · FastAPI · MySQL 8 · Redis 7 · SQLAlchemy 2.0(async) · Alembic · Celery · Docker Compose · Nginx
+> **技术栈**：Python 3.12 · FastAPI · MySQL 8 · Redis 7 · SQLAlchemy 2.0(async) · Alembic · Celery · Prometheus · Docker Compose · Nginx
+
+## 压测结果（Locust 端到端，100 并发）
+
+| 优化步骤 | QPS | P50 | P99 |
+|---|---|---|---|
+| 基线（无缓存） | 501 | 80ms | 770ms |
+| + Redis 缓存（逻辑过期） | 998 | 56ms | 140ms |
+| + 进程内 L1 LRU | 1104 | 39ms | 140ms |
+| **+ 惰性 session + 连接池调优** | **1449** | **26ms** | **88ms** |
+
+完整数据、因果链与四个真实事故见 [docs/bench.md](docs/bench.md)。
+本机 WSL2 数据，非云服务器；复现命令见文末。
 
 ## 状态
 
@@ -24,7 +36,45 @@ curl -X POST http://101.200.80.105/api/shorten \
 - [x] Week 5：压测与优化（Locust + py-spy + 多级缓存）→ [压测笔记](docs/bench.md)
 - [x] Week 6：异步统计与批量聚合 → [统计笔记](docs/stats.md)
 - [x] Week 7：可观测性（Prometheus / Grafana / 结构化日志 / 告警）→ [可观测性笔记](docs/observability.md)
-- [ ] Week 8：测试、CI、README 终稿
+- [x] Week 8：测试覆盖率 91% / CI 四道门 / 技术文章 → [文章](docs/article.md)
+
+## 架构
+
+```
+                        ┌─────────────┐
+        公网 80  ───────►│    Nginx    │  反代 / XFF 透传 / 拒绝 /metrics
+                        └──────┬──────┘
+                               ▼
+                    ┌──────────────────────┐
+                    │  FastAPI (uvicorn×2) │
+                    │  ┌────────────────┐  │
+                    │  │ request_id 中间件│  │  JSON 日志 + HTTP 指标
+                    │  └───────┬────────┘  │
+                    │          ▼           │
+                    │  ① L1 进程内 LRU     │  ~96.9% 命中，零网络往返
+                    │          │ miss      │
+                    │          ▼           │
+                    │  ② 水位前置过滤      │  ID > 水位 → 直接 404
+                    │          │           │
+                    │          ▼           │
+                    │  ③ Redis (L2)        │  逻辑过期 + 熔断降级
+                    │          │ miss      │
+                    │          ▼           │
+                    │  ④ MySQL 回源        │  惰性 session，按需开
+                    └──────────┬───────────┘
+                               │ 命中计数（内存 dict，纳秒）
+                               ▼
+                    ┌──────────────────────┐
+                    │  后台批量落库 (5s)    │  一条 upsert 处理成百短码
+                    │  → url_stat 聚合表    │
+                    └──────────────────────┘
+
+    旁路：Prometheus ◄── /metrics        Grafana（SSH 隧道）
+          Celery worker/beat ── 统计清理 / 定时保险
+```
+
+**读路径三级过滤**（越靠前越便宜）：L1 → 前置过滤 → Redis → MySQL。
+**写路径**：号段发号器（内存发号）→ MySQL → 预热 Redis（不预热 L1）。
 
 ## 快速开始
 
@@ -37,11 +87,17 @@ uv run alembic upgrade head             # 建表 + 初始化发号器号段
 uv run uvicorn app.main:app --reload    # 开发服务器，http://localhost:8000/docs
 ```
 
+跑测试（含覆盖率门槛）：
+
+```bash
+uv run pytest                           # 168 个测试，覆盖率 91%
+```
+
 ### 生产部署（服务器一键起）
 
 ```bash
 cp .env.prod.example .env.prod   # 改密码与 PUBLIC_HOST
-bash scripts/deploy.sh           # build → 迁移 → 启动 → 冒烟
+bash scripts/deploy.sh           # build → 迁移 → 启动 → 冒烟 → 监控栈
 ```
 
 `deploy.sh` 幂等，可重复执行。它做五件事：构建镜像、起 MySQL/Redis、等 healthy、
@@ -224,6 +280,8 @@ C 是纯计数上界。端到端（Locust，统计全开）：**1111 QPS / P50 4
 
 uvloop 提升的是尾延迟（P99 82→46ms，两轮复现），不是吞吐。
 瓶颈在 Redis/MySQL 的 IO 等待而非事件循环，所以改善的是调度抖动。
+Week 5 用 Locust 复测时无收益（1269 QPS / P99 100ms，噪声范围内）——
+不同瓶颈形态下结论不同，"什么都没变"也是有效结论。
 
 <!-- 这张表是简历上 "QPS xxxx" 那句话的唯一依据。没有数据不要写数字。 -->
 
@@ -236,7 +294,7 @@ uv run python -m scripts.bench_cache               # 进程内：策略 × 三�
 uv run python -m scripts.bench_http                # HTTP 层：uvloop / 策略对比
 uv run python -m scripts.bench_stats               # 统计形态：同步 / Redis / 内存聚合
 
-# Locust 端到端（Week 5 正式基线，详细步骤见 docs/bench.md）：
+# Locust 端到端（正式基线，详细步骤见 docs/bench.md）：
 CACHE_ENABLED=true CACHE_STRATEGY=logical_expire LOCAL_CACHE_MAXSIZE=10000 \
   DB_POOL_SIZE=20 DB_MAX_OVERFLOW=40 HITS_RECORD_ENABLED=false \
   PORT=8002 uv run python -m app.runtime &
@@ -246,6 +304,129 @@ SCENARIO=read_hot uv run locust -f scripts/locustfile.py --headless \
 # py-spy 火焰图（压测进行中另开窗口）：
 uv run py-spy record --pid <pid> --duration 15 --rate 100 --format speedscope -o profile.json
 ```
+
+## 面试问答预演
+
+<details>
+<summary><b>为什么不用布隆过滤器防穿透？</b></summary>
+
+短码是 Base62(自增 ID)，键空间严格单调——`ID > 已分配 max_id` 就一定不存在。
+O(1) 内存（两个整数）、零假阴性、不用预热。布隆的优势（任意键空间）在这里
+用不上，代价（预热、内存线性增长、重建）却全在。
+
+但水位挡不住"号段内空洞"（号段已分配但号没发完），那只能靠负缓存——
+两类必须分开测。实测：未来号用过滤后 34274 QPS / 零回源；
+号段内空洞过滤后仍是 5431 QPS / 100 次回源。
+
+</details>
+
+<details>
+<summary><b>逻辑过期 vs 互斥锁，你选哪个？</b></summary>
+
+两种都实现了，压测对比：
+- 过期瞬间：逻辑过期 **6905 QPS / P99 19ms**，互斥锁 5357 / 82ms
+- 冷启动：逻辑过期**退化**（没有旧值可返回），互斥锁才有价值
+
+选逻辑过期的前提是**数据不可变**（短链没有编辑接口）。
+一旦加"修改 URL"，旧值就会"错"而不只是"旧"，必须换回互斥锁。
+
+能说清"这个选择什么时候会失效"，比记住结论更有价值。
+
+</details>
+
+<details>
+<summary><b>多级缓存的必要性？</b></summary>
+
+两个维度都要答：
+- **正常路径**：L1 命中率 96.9%，P50 从 56ms 降到 39ms（零网络往返）
+- **故障路径**：Redis 挂掉时 L1 里的热点照常服务——**降级不掉速**
+
+后者才是核心价值。单级缓存在故障场景没有任何缓冲。
+设计约束：L1 只存正结果（负缓存无法跨进程失效，会误杀新链接）；
+`store()` 只预热 L2（预热 L1 会短路逻辑过期的 stale 检测，这是测试抓出的回归）。
+
+</details>
+
+<details>
+<summary><b>1449 QPS 是怎么来的？</b></summary>
+
+一条完整的因果链，不是单点优化：
+```
+加 L1 → 回源从"稳定 4%"变成"突发 100 并发"
+      → 连接池 10+20 被打穿（QueuePool timeout）
+      → 池调到 20+40 → 1449 QPS / P99 88ms
+```
+中间还有一步：py-spy 发现 `Session.__init__` 占热路径 7%，
+而 96% 请求用不到 session → 改惰性 session → 才暴露出池的突发容量不足。
+
+**优化会移动瓶颈**，只看最后一步会得出"调池子就能翻倍"的错误结论。
+
+</details>
+
+<details>
+<summary><b>统计为什么不直接用消息队列？</b></summary>
+
+消息投递本身就是 IO。每请求投递一个消息，只是把瓶颈从 MySQL 挪到 Redis——
+十万 QPS 就是两万次/秒的 Redis 写。
+
+实测三种形态：同步 UPDATE 1250 QPS → Redis RPUSH 4345 → **内存聚合 70 万**。
+差 560 倍。核心是**减少 IO 次数**，不是换个地方做 IO。
+
+异步的代价要主动讲：落库失败回缓冲重试、kill -9 丢最近几秒、
+优雅关闭靠 lifespan 顺序兜底（先刷缓冲再关连接池）。
+
+</details>
+
+<details>
+<summary><b>XFF 应该取哪个 IP？</b></summary>
+
+**不是第一个。** XFF 客户端可伪造，Nginx 的 `$proxy_add_x_forwarded_for`
+在末尾追加。攻击者发 `X-Forwarded-For: 9.9.9.9`，到服务端变成
+`9.9.9.9, 真实IP`——取第一个就拿到伪造值。
+
+正确做法：从右往左扫，跳过内网段（10/8、172.16/12、192.168/16、回环），
+第一个非内网 IP 才是我们自己的代理链追加的可信值。
+
+这个方法成立的前提是"在 Nginx 反代后面"。绕过反代直连时它会失效——
+能说清前提比背做法重要。
+
+</details>
+
+<details>
+<summary><b>302 还是 301？</b></summary>
+
+短链要统计就必须 302。301 会被浏览器**永久缓存**，第二次访问起不再请求
+服务端，统计从第二次起全丢。
+
+301 只适合"确定永不变更"的重定向（比如域名级 http→https）。
+
+</details>
+
+<details>
+<summary><b>多 worker 下 P99 怎么算？</b></summary>
+
+不能用 Summary——它在**每个进程内**算分位，多 worker 时无法合并
+（worker A 的 P99 是 50ms、B 是 200ms，取平均没有意义）。
+
+必须用 Histogram：桶是累加计数器，跨实例可直接求和，
+Prometheus 侧 `histogram_quantile()` 才是真 P99。
+
+另外标签只能用有界维度：`code` 当标签会产生 62^7 量级的时间序列
+（cardinality explosion），所以 `route` 用模板 `/{code}`。
+
+</details>
+
+<details>
+<summary><b>request_id 怎么在全链路传递？</b></summary>
+
+用 `ContextVar` 而不是函数参数：从路由到 service 到 cache 到 DB 层，
+参数传递会污染每一层签名，而且 **SQLAlchemy/redis 这些第三方库根本传不进去**。
+
+ContextVar 是 asyncio 原生的上下文隔离机制，按协程隔离，并发请求不串 ID。
+上游有 `X-Request-ID` 就复用（分布式追踪前提），并回传响应头
+（用户报障时提供 ID，运维一把捞出全链路日志）。
+
+</details>
 
 ## 项目结构
 
@@ -280,7 +461,7 @@ shortlink/
 ├── scripts/bench_stats.py        #   三种统计形态对照（同步/Redis/内存聚合）
 ├── scripts/locustfile.py         #   Locust 压测（Zipf 热点分布、多场景）
 ├── scripts/seed_bench.py         #   压测数据准备（可复现的热点结构）
-├── tests/                        # 157 个测试（缓存/穿透/L1/统计/可观测性/编排/接口）
+├── tests/                        # 168 个测试，覆盖率 91%（CI 门槛 80%）
 ├── deploy/nginx.conf             # 反代、gzip、XFF 透传、keepalive、/metrics 拒绝公网
 ├── deploy/prometheus.yml         # 抓取配置（15s 间隔，7 天保留）
 ├── deploy/alerts.yml             # 7 条告警规则（每条带 runbook）
@@ -292,14 +473,15 @@ shortlink/
 ├── .env.example                  # 本地开发环境变量模板
 ├── .env.prod.example             # 生产环境变量模板（真 .env.prod 不提交）
 ├── .dockerignore                 # 构建上下文排除项
-├── .github/workflows/ci.yml      # CI：ruff + black + mypy + pytest
+├── .github/workflows/ci.yml      # CI 四道门：lint/类型/覆盖率 + 配置校验 + 镜像构建
 ├── docs/design.md                # 设计文档 + 决策记录 + 面试问答预演
 ├── docs/cache.md                 # 缓存层技术笔记（三种异常 + 实测数据）
 ├── docs/bench.md                 # 压测与优化笔记（Locust + py-spy + 连接池）
 ├── docs/stats.md                 # 异步统计笔记（批量聚合 + XFF + 302）
 ├── docs/observability.md         # 可观测性笔记（Histogram vs Summary / 告警设计）
+├── docs/article.md               # 对外技术文章（四次优化与四个事故）
 ├── docs/weekly/                  # 每周周报（含卡点与面试素材）
-└── pyproject.toml                # 依赖、ruff/black/mypy/pytest 配置
+└── pyproject.toml                # 依赖、ruff/black/mypy/pytest/coverage 配置
 ```
 
 ## 本地环境备忘

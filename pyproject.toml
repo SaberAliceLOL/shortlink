@@ -34,6 +34,7 @@ dev = [
     "aiosqlite>=0.22.1",
     "fakeredis[lua]>=2.40.0",
     "py-spy>=0.4.4",
+    "pytest-cov>=7.1.0",
 ]
 
 [tool.black]
@@ -63,3 +64,15 @@ ignore_missing_imports = true
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 testpaths = ["tests"]
+addopts = "--cov=app --cov-report=term-missing"
+
+[tool.coverage.run]
+# runtime.py 是启动入口（uvicorn 装配），只能在真进程里验证；
+# 单测覆盖它等于测 uvicorn 本身，没有价值。
+omit = ["app/runtime.py"]
+
+[tool.coverage.report]
+exclude_lines = [
+    "pragma: no cover",
+    "if __name__ == .__main__.:",
+]

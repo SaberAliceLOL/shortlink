@@ -78,18 +78,29 @@ class StatsFlusher:
         await self.flush_once()  # 收尾
 
     async def flush_once(self) -> int:
-        """执行一次 flush。并发安全（单飞）。返回写入的短码数。"""
-        async with self._lock:
-            written = await self._writer.flush()
-            if written:
-                self.flushes += 1
-                self.total_written += written
-                STATS_FLUSHES.inc()
-            elif self._writer.last_error is not None:
-                STATS_FLUSH_FAILURES.inc()
-            # 缓冲积压量：持续升高 = flush 跟不上（DB 可能有问题）
-            STATS_PENDING_CODES.set(self._writer.counter.pending_codes)
-            return written
+        """执行一次 flush。并发安全（单飞）。返回写入的短码数。
+
+        这里的异常语义：`BatchWriter.flush` 自己已经吞掉落库异常并返回 0，
+        所以正常情况下这里不该抛。但**关闭路径上的收尾 flush 必须有兜底**——
+        DB 已不可用时抛出去会让 lifespan 的后续清理（engine.dispose、
+        redis.aclose）全部跳过，连接泄漏比丢几秒计数严重得多。
+        """
+        try:
+            async with self._lock:
+                written = await self._writer.flush()
+                if written:
+                    self.flushes += 1
+                    self.total_written += written
+                    STATS_FLUSHES.inc()
+                elif self._writer.last_error is not None:
+                    STATS_FLUSH_FAILURES.inc()
+                # 缓冲积压量：持续升高 = flush 跟不上（DB 可能有问题）
+                STATS_PENDING_CODES.set(self._writer.counter.pending_codes)
+                return written
+        except Exception:  # noqa: BLE001 — 后台路径，绝不能让统计影响主流程
+            STATS_FLUSH_FAILURES.inc()
+            logger.exception("统计 flush 异常（数据仍在缓冲，下轮重试）")
+            return 0
 
     async def _loop(self) -> None:
         while not self._stop.is_set():
