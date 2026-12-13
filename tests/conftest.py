@@ -19,6 +19,7 @@ from app.core.config import Settings
 from app.core.deps import get_db, get_idgen, get_shortlink_service
 from app.main import create_app
 from app.models import Base
+from app.services.hit_counter import LocalCounter
 from app.services.idgen import SegmentIDGen
 from app.services.shortlink_service import ShortlinkService
 
@@ -96,9 +97,25 @@ def build_service(
     settings: Settings,
     *,
     clock: Callable[[], float] | None = None,
+    hit_counter: LocalCounter | None = None,
 ) -> ShortlinkService:
     """用真实生产代码装配一套独立链路（独立缓存、独立熔断、独立水位）。"""
-    return ShortlinkService.build(redis, session_factory, settings, wall_clock=clock)
+    return ShortlinkService.build(
+        redis,
+        session_factory,
+        settings,
+        wall_clock=clock,
+        hit_counter=hit_counter,
+    )
+
+
+@pytest_asyncio.fixture
+async def hit_counter(settings: Settings) -> LocalCounter:
+    """每个测试一份独立计数缓冲（不共享 deps 里的全局单例）。"""
+    return LocalCounter(
+        max_codes=settings.stats_max_codes,
+        flush_threshold=settings.stats_flush_threshold,
+    )
 
 
 @pytest_asyncio.fixture
@@ -106,12 +123,13 @@ async def client(
     session_factory: async_sessionmaker[AsyncSession],
     fake_redis: FakeRedis,
     settings: Settings,
+    hit_counter: LocalCounter,
 ) -> AsyncIterator[tuple[AsyncClient, ShortlinkService]]:
     async def override_db() -> AsyncIterator[AsyncSession]:
         async with session_factory() as session:
             yield session
 
-    service = build_service(fake_redis, session_factory, settings)
+    service = build_service(fake_redis, session_factory, settings, hit_counter=hit_counter)
     app = create_app()
     app.dependency_overrides[get_db] = override_db
     app.dependency_overrides[get_idgen] = lambda: SegmentIDGen(session_factory, "shortlink")
@@ -129,3 +147,11 @@ async def http(
 ) -> AsyncIterator[AsyncClient]:
     """只要 HTTP 客户端的测试用这个（绝大多数）。"""
     yield client[0]
+
+
+@pytest_asyncio.fixture
+async def service(
+    client: tuple[AsyncClient, ShortlinkService],
+) -> ShortlinkService:
+    """要直接看 service 内部状态（如命中计数）的测试用。"""
+    return client[1]

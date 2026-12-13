@@ -15,6 +15,7 @@ from redis.asyncio import Redis, from_url
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 
 from app.core.config import Settings, get_settings
+from app.services.hit_counter import BatchWriter, LocalCounter
 from app.services.idgen import SegmentIDGen
 from app.services.shortlink_service import ShortlinkService
 
@@ -71,13 +72,29 @@ def get_idgen() -> SegmentIDGen:
     return _idgen
 
 
+# 访问统计缓冲：进程内聚合器，跳转埋点写它，StatsFlusher 定期批量落库
+_hit_counter = LocalCounter(
+    max_codes=_settings.stats_max_codes,
+    flush_threshold=_settings.stats_flush_threshold,
+)
+
 # 缓存与前置过滤器都是进程级单例：缓存要共享熔断状态与进程内计数，
 # 水位守卫要共享本地水位（否则每个请求都要去 DB refresh 一次）
-_service = ShortlinkService.build(redis_client, AsyncSessionLocal, _settings)
+_service = ShortlinkService.build(
+    redis_client, AsyncSessionLocal, _settings, hit_counter=_hit_counter
+)
 
 
 def get_shortlink_service() -> ShortlinkService:
     return _service
+
+
+# 批量落库器：把 _hit_counter 的缓冲写进 url_stat
+hit_writer = BatchWriter(AsyncSessionLocal, _hit_counter)
+
+
+def get_hit_writer() -> BatchWriter:
+    return hit_writer
 
 
 __all__ = [
@@ -89,4 +106,6 @@ __all__ = [
     "get_app_settings",
     "get_idgen",
     "get_shortlink_service",
+    "hit_writer",
+    "get_hit_writer",
 ]

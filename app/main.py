@@ -7,14 +7,23 @@ from fastapi import Depends, FastAPI
 
 from app.api.landing import router as landing_router
 from app.api.shortlink import router as shortlink_router
-from app.core.deps import engine, get_shortlink_service, redis_client
+from app.core.config import get_settings
+from app.core.deps import engine, get_shortlink_service, hit_writer, redis_client
 from app.services.shortlink_service import ShortlinkService
+from app.services.stats_scheduler import StatsFlusher
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    # Week 6：后台统计落库。Web 进程自己攒的计数必须自己 flush——
+    # Celery worker 与 uvicorn 是不同进程，内存不共享。
+    flusher = StatsFlusher(hit_writer, interval_seconds=get_settings().stats_flush_interval_seconds)
+    flusher.start()
+    app.state.stats_flusher = flusher
     yield
-    # 关闭时释放连接池（压测必配，否则大量 TIME_WAIT）
+    # 关闭顺序有讲究：先停统计（把缓冲写完），再关连接池——
+    # 反过来的话最后一次 flush 会拿不到连接，最近几秒的计数白攒。
+    await flusher.stop()
     await engine.dispose()
     await redis_client.aclose()
 

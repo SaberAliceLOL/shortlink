@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from app.core.config import Settings
 from app.models.url_map import UrlMap
 from app.services.cache import ShortlinkCache
+from app.services.hit_counter import LocalCounter
 from app.services.idgen import SegmentIDGen
 from app.services.prefilter import Prefilter, build_prefilter
 
@@ -30,6 +31,7 @@ class ShortlinkService:
         *,
         record_hits: bool = True,
         session_factory: async_sessionmaker[AsyncSession] | None = None,
+        hit_counter: LocalCounter | None = None,
     ) -> None:
         # 公开而非私有：压测脚本与运维视角都需要看/操作这两层
         # （重置熔断、刷新水位、读命中率）。把它们藏成 _cache 只会逼调用方
@@ -39,6 +41,8 @@ class ShortlinkService:
         self._record_hits = record_hits
         # 惰性回源用：resolve(db=None) 时进入回源才开 session（见 resolve 注释）
         self._session_factory = session_factory
+        # 访问计数缓冲（Week 6）：进程内 dict，由 StatsFlusher 定期批量落库
+        self._hit_counter = hit_counter
 
     @classmethod
     def build(
@@ -49,6 +53,7 @@ class ShortlinkService:
         *,
         biz_tag: str = "shortlink",
         wall_clock: Callable[[], float] | None = None,
+        hit_counter: LocalCounter | None = None,
     ) -> ShortlinkService:
         """按一份 Settings 装配整条链路。
 
@@ -64,6 +69,7 @@ class ShortlinkService:
             prefilter,
             record_hits=settings.hits_record_enabled,
             session_factory=session_factory,
+            hit_counter=hit_counter,
         )
 
     async def create(self, url: str, db: AsyncSession, idgen: SegmentIDGen) -> str:
@@ -112,10 +118,21 @@ class ShortlinkService:
 
         return await self.cache.resolve(code, load)
 
-    async def record_hit(self, code: str) -> None:
-        if not self._record_hits:
+    def record_hit(self, code: str, *, client_ip: str = "unknown") -> None:
+        """记录一次访问（同步方法，纯内存）。
+
+        Week 6 的核心改动：从"每请求一次 Redis LPUSH"（网络往返 + 序列化）
+        改成"进程内计数 + 后台批量落库"。热路径上只剩一次 dict 自增，
+        纳秒级；真正的 IO 由 StatsFlusher 每 5 秒批量做一次。
+
+        原 Redis LPUSH 的明细流水已经移除：它和聚合表回答的不是同一个问题，
+        而"最近访问明细"这个需求在 Week 7 会由结构化日志（带 request_id）
+        更好地承载——日志本来就是 append-only 的流水，不该再用一个 Redis list
+        重复实现一遍。
+        """
+        if not self._record_hits or self._hit_counter is None:
             return
-        await self.cache.record_hit(code)
+        self._hit_counter.incr(code)
 
     def cache_stats(self) -> dict[str, object]:
         """进程内计数快照。压测脚本用它核对"这批请求里有多少真回源了"。"""

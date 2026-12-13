@@ -19,6 +19,7 @@ dependencies = [
     # 所以在真正的驱动 PyMySQL 上声明 extra，不依赖上层包转发。
     "pymysql[rsa]>=1.1",
     "locust>=2.48.0",
+    "celery>=5.7.0",
 ]
 
 [dependency-groups]

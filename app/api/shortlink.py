@@ -8,7 +8,7 @@
 
 import logging
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from fastapi.responses import RedirectResponse
 from pydantic import HttpUrl, ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -17,6 +17,7 @@ from app.core.config import get_settings
 from app.core.deps import get_db, get_idgen, get_shortlink_service
 from app.schemas.shortlink import ShortenRequest, ShortenResponse
 from app.services.base62 import is_valid_code
+from app.services.client_ip import client_ip_from_xff
 from app.services.idgen import SegmentIDGen
 from app.services.shortlink_service import ShortlinkService
 
@@ -62,9 +63,42 @@ async def shorten(
     return ShortenResponse(code=code, short_url=short_url, long_url=url)
 
 
+@router.get("/api/stats/{code}")
+async def get_stats(
+    code: str,
+    db: AsyncSession = Depends(get_db),
+) -> dict[str, object]:
+    """单个短链的访问统计（Week 6）。
+
+    读的是聚合表 url_stat，不是明细流水。
+    命中次数可能比"真实的访问数"略少——进程内缓冲每 5 秒才落一次库，
+    最近几秒的计数还在内存里。这是异步统计的固有延迟，不是 bug。
+
+    注意注册顺序：本路由必须放在 /{code} 兜底之前。FastAPI 按注册顺序匹配，
+    "/api/stats/xxx" 若排在 "/{code}" 后面，会被当成 7 字符以内不成立…
+    实际是 "/api/stats/xxx" 有两段，单段路由匹配不到——但 "/api/stats" 这种
+    单段路径（如果有人误请求）会落到 /{code}。保持"具体在前、兜底在后"的习惯，
+    比赌路由匹配规则可靠。
+    """
+    if not is_valid_code(code):
+        raise HTTPException(status_code=404, detail="not found")
+    from app.models.url_stat import UrlStat
+
+    row = await db.get(UrlStat, code)
+    if row is None:
+        return {"code": code, "hit_count": 0, "exists": False}
+    return {
+        "code": code,
+        "hit_count": row.hit_count,
+        "last_hit_at": row.last_hit_at.isoformat() if row.last_hit_at else None,
+        "exists": True,
+    }
+
+
 @router.get("/{code}", response_class=RedirectResponse, status_code=status.HTTP_302_FOUND)
 async def redirect(
     code: str,
+    request: Request,
     service: ShortlinkService = Depends(get_shortlink_service),
 ) -> RedirectResponse:
     # 廉价防御：格式非法的 code 连存储都不碰（设计文档 D4）。
@@ -83,7 +117,12 @@ async def redirect(
     if url is None:
         raise HTTPException(status_code=404, detail="not found")
 
-    # 埋点：Week 6 的统计入口，先落 Redis list，格式定了就不再动
-    await service.record_hit(code)
-
+    # 埋点：Week 6 起不再 1:1 写 Redis（那是序列化 + 网络往返），
+    # 改成进程内计数（纳秒级）→ 后台批量落库。
+    # 真实 IP 从 XFF 取：request.client.host 永远是 Nginx 的内网地址。
+    ip = client_ip_from_xff(
+        request.headers.get("x-forwarded-for"),
+        request.client.host if request.client else None,
+    )
+    service.record_hit(code, client_ip=ip)
     return RedirectResponse(url=url, status_code=status.HTTP_302_FOUND)

@@ -22,7 +22,7 @@ curl -X POST http://101.200.80.105/api/shorten \
 - [x] Week 1-2：基础功能跑通（生成 + 302 跳转，**已部署上线**）
 - [x] Week 3-4：Redis 缓存与三种缓存异常治理 → [技术笔记](docs/cache.md)
 - [x] Week 5：压测与优化（Locust + py-spy + 多级缓存）→ [压测笔记](docs/bench.md)
-- [ ] Week 6：Celery 异步统计、批量聚合落库
+- [x] Week 6：异步统计与批量聚合 → [统计笔记](docs/stats.md)
 - [ ] Week 7：Prometheus + Grafana 可观测性
 - [ ] Week 8：测试、CI、README 终稿
 
@@ -68,7 +68,8 @@ docker load -i ~/shortlink-app.tar
 |---|---|
 | `GET /` | 服务首页（接口说明 + 示例，给人看的，不进 OpenAPI） |
 | `POST /api/shorten` | 长链换短码，返回 `{code, short_url, long_url}` |
-| `GET /{code}` | 短码 302 跳转 + 埋点（`code\|timestamp_ms` 进 Redis list） |
+| `GET /{code}` | 短码 302 跳转 + 进程内计数（后台每 5s 批量落库） |
+| `GET /api/stats/{code}` | 单链访问统计（读 `url_stat` 聚合表，含 5s 级延迟） |
 | `GET /health` | 健康检查（供容器探针用） |
 | `GET /internal/cache-stats` | 缓存命中率 / 回源次数 / 熔断状态 / 过滤器拒绝数（进程内计数，Week 7 交给 Prometheus） |
 
@@ -98,6 +99,11 @@ docker load -i ~/shortlink-app.tar
 | 18 | store() 只预热 L2，不预热 L1 | 预热 L1 会短路逻辑过期的 stale 检测（测试抓出的回归）：旧值在 L1 TTL 内一直"合法"，后台刷新轮不到发生 |
 | 19 | 跳转路径惰性开 session | py-spy 火焰图显示 Session.__init__ 占热路径 ~7%，但 >96% 请求被 L1/L2 挡住用不到 session；依赖注入惯用法给热路径让路 |
 | 20 | 连接池 10+20 → 20+40 | L1 上线后回源变成突发，100 并发冷启动 miss 打穿 30 连接上限；MySQL max_connections=151，单 worker 60 连接占 40%。这是"L1 → 突发 → 池耗尽 → 调大"全链路的最后一环 |
+| 21 | 统计走内存聚合 + 批量 upsert，不用消息队列 | 每请求投递消息只是把瓶颈从 MySQL 挪到 Redis（仍是每请求一次 IO）。实测：同步 UPDATE 1250 QPS → Redis RPUSH 4345 → 内存聚合 70 万，**差 560 倍**。核心是减少 IO 次数，不是换个地方做 IO |
+| 22 | 统计用聚合表而非明细流水 | 十万 QPS 的明细就是十万行/秒随机写；99% 明细没人看。"最近访问明细"需求由 Week 7 的结构化日志承载，不该用 OLTP 表重复实现 |
+| 23 | 跳转用 302 不用 301 | 301 被浏览器永久缓存，第二次访问起不再回来，统计从第二次起全丢。短链要统计就必须 302 |
+| 24 | XFF 从右往左扫取第一个非内网 IP | XFF 最左值客户端可伪造（Nginx 只在末尾追加）。取第一个是教科书级错误；从右扫才能拿到我们自己的代理链追加的可信值 |
+| 25 | Celery 之外还要进程内调度器 | Celery worker 与 uvicorn 是不同进程，内存缓冲不共享。Web 进程攒的计数必须自己 flush，Celery 只负责清理与二次保险 |
 
 ## 部署踩坑记录（都是真实事故，面试可直接讲）
 
@@ -128,6 +134,17 @@ docker load -i ~/shortlink-app.tar
 
 因果链比表格更重要：**加 L1 → 回源变成突发 → 突发打穿连接池 → 池调大 → QPS 翻倍**。
 L1 命中率 96.9%（34800/35877），Redis 挂掉时热点照常服务（降级不掉速）。
+
+### Week 6：统计形态对照（100 并发 / 4000 次访问 / 50 个热点码）
+
+| 统计形态 | QPS | P50 (ms) | 说明 |
+|---|---|---|---|
+| A. 同步写（每请求 UPDATE url_stat） | 1250 | 71 | 行锁争用 + 随机写 |
+| B. Redis RPUSH（每请求一次往返） | 4345 | 11 | 只是把瓶颈从 MySQL 挪到 Redis |
+| C. 内存聚合 + 批量 upsert（本项目） | **705105** | ~0 | 纳秒级 dict 自增，每 5s 批量落库 |
+
+C 是纯计数上界。端到端（Locust，统计全开）：**1111 QPS / P50 41ms / 零失败**，
+与 Week 5 关闭埋点同区间——统计不再是瓶颈。完整分析见 [docs/stats.md](docs/stats.md)。
 
 ### 进程内对照（100 并发，每轮 4000 请求，50 个热点短码）
 
@@ -185,6 +202,7 @@ docker compose up -d && uv run alembic upgrade head
 uv run python -m scripts.seed_bench --count 2000   # 压测数据准备
 uv run python -m scripts.bench_cache               # 进程内：策略 × 三种异常
 uv run python -m scripts.bench_http                # HTTP 层：uvloop / 策略对比
+uv run python -m scripts.bench_stats               # 统计形态：同步 / Redis / 内存聚合
 
 # Locust 端到端（Week 5 正式基线，详细步骤见 docs/bench.md）：
 CACHE_ENABLED=true CACHE_STRATEGY=logical_expire LOCAL_CACHE_MAXSIZE=10000 \
@@ -212,29 +230,36 @@ shortlink/
 │   ├── services/idgen.py         #   号段式发号器（内存发号，耗尽才碰 DB）
 │   ├── services/cache.py         #   Cache Aside + 互斥锁/逻辑过期 + 熔断降级
 │   ├── services/local_lru.py     #   L1 进程内 LRU（TTL + 惰性过期 + 分层统计）
+│   ├── services/hit_counter.py   #   访问计数聚合（内存 dict + 批量 upsert）
+│   ├── services/stats_scheduler.py #  后台 flush 调度（含优雅关闭收尾）
+│   ├── services/client_ip.py     #   XFF 从右往左扫取真实 IP
 │   ├── services/prefilter.py     #   穿透前置过滤：水位守卫 + 布隆（对比实现）
 │   ├── services/shortlink_service.py  # 三级过滤的编排
+│   ├── tasks.py                  #   Celery 应用（flush / 清理任务）
 │   ├── runtime.py                #   启动入口（BENCH_LOOP=asyncio|uvloop）
 │   └── main.py                   #   入口；/health 必须注册在 /{code} 之前
 ├── alembic/
 │   ├── env.py                    #   迁移环境（同步 pymysql 驱动）
-│   └── versions/                 #   建表 → 号段种子 → 短码排序规则
+│   └── versions/                 #   建表 → 号段种子 → 排序规则 → url_stat
 ├── scripts/bench_cache.py        #   进程内对照压测：策略 × 三种缓存异常
 ├── scripts/bench_http.py         #   HTTP 层压测：uvloop / 策略对比
+├── scripts/bench_stats.py        #   三种统计形态对照（同步/Redis/内存聚合）
 ├── scripts/locustfile.py         #   Locust 压测（Zipf 热点分布、多场景）
 ├── scripts/seed_bench.py         #   压测数据准备（可复现的热点结构）
-├── tests/                        # 117 个测试（缓存/穿透/L1/编排/接口，SQLite+fakeredis 替身）
+├── tests/                        # 140 个测试（缓存/穿透/L1/统计/编排/接口，SQLite+fakeredis 替身）
 ├── deploy/nginx.conf             # 反代、gzip、XFF 透传、keepalive
 ├── scripts/deploy.sh             # 服务器幂等部署（支持 SKIP_BUILD=1）
 ├── Dockerfile                    # 多阶段构建，非 root uid 10001，内置 HEALTHCHECK
 ├── docker-compose.yml            # 本地开发：MySQL + Redis（映射 3306/6379）
-├── docker-compose.prod.yml       # 生产：app + MySQL + Redis + Nginx（只暴露 80）
+├── docker-compose.prod.yml       # 生产：app + worker + beat + MySQL + Redis + Nginx
 ├── .env.example                  # 本地开发环境变量模板
 ├── .env.prod.example             # 生产环境变量模板（真 .env.prod 不提交）
 ├── .dockerignore                 # 构建上下文排除项
 ├── .github/workflows/ci.yml      # CI：ruff + black + mypy + pytest
 ├── docs/design.md                # 设计文档 + 决策记录 + 面试问答预演
 ├── docs/cache.md                 # 缓存层技术笔记（三种异常 + 实测数据）
+├── docs/bench.md                 # 压测与优化笔记（Locust + py-spy + 连接池）
+├── docs/stats.md                 # 异步统计笔记（批量聚合 + XFF + 302）
 ├── docs/weekly/                  # 每周周报（含卡点与面试素材）
 └── pyproject.toml                # 依赖、ruff/black/mypy/pytest 配置
 ```

@@ -89,10 +89,66 @@ services:
         condition: service_healthy
     # 容器内不跑迁移，迁移由部署脚本显式执行（见 scripts/deploy.sh）：
     # 应用启动和 schema 变更解耦，回滚时不会“代码退回但表已改”
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/health')"]
+      interval: 15s
+      timeout: 3s
+      retries: 3
+      start_period: 20s
     deploy:
       resources:
         limits:
           memory: 400M
+
+  # Week 6：统计任务 worker。与 app 同镜像、不同入口——
+  # Celery worker 只需要执行后台任务，不接 HTTP 流量。
+  # 单并发足够：flush 任务是"批量写"，串行反而避免了重复刷同批数据。
+  worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: shortlink-app:latest
+    container_name: shortlink-prod-worker
+    restart: unless-stopped
+    env_file: .env.prod
+    logging: *default-logging
+    environment:
+      APP_ENV: prod
+      MYSQL_HOST: mysql
+      REDIS_HOST: redis
+    command:
+      ["celery", "-A", "app.tasks.celery_app", "worker", "--loglevel=info", "--concurrency=1"]
+    depends_on:
+      mysql:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          memory: 200M
+
+  # 定时调度：每 5 秒 flush、每小时清理孤儿统计。
+  # 与 worker 分开是 Celery 的约定——beat 只发消息不执行，
+  # 合并到 worker 里会引入"beat 重启导致定时任务漂移"的问题。
+  beat:
+    image: shortlink-app:latest
+    container_name: shortlink-prod-beat
+    restart: unless-stopped
+    env_file: .env.prod
+    logging: *default-logging
+    environment:
+      APP_ENV: prod
+      MYSQL_HOST: mysql
+      REDIS_HOST: redis
+    command: ["celery", "-A", "app.tasks.celery_app", "beat", "--loglevel=info"]
+    depends_on:
+      redis:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          memory: 100M
 
   nginx:
     image: nginx:1.27-alpine

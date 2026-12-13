@@ -74,12 +74,20 @@ class TestRedirect:
         """全角数字是 isalnum()=True 的字符，但不是 Base62，必须直接 404。"""
         assert (await http.get("/１２３４５", follow_redirects=False)).status_code == 404
 
-    async def test_hit_recorded(self, http, fake_redis) -> None:
+    async def test_hit_recorded_locally(self, http, fake_redis, service, hit_counter) -> None:
+        """Week 6：埋点改走进程内计数，不再 1:1 写 Redis。
+
+        断言 Redis 不再有 hits list（这是"网络往返移出热路径"的行为锁），
+        计数进入 LocalCounter 缓冲。
+        """
         code = (await http.post("/api/shorten", json={"url": LONG_URL})).json()["code"]
         await http.get(f"/{code}", follow_redirects=False)
-        # 埋点格式：code|timestamp_ms
-        items = await fake_redis.lrange("hits", 0, -1)
-        assert len(items) == 1 and items[0].startswith(f"{code}|")
+
+        # Redis 明细流水已经移除
+        assert await fake_redis.lrange("hits", 0, -1) == []
+        # 计数进了进程内缓冲
+        assert hit_counter.pending_codes == 1
+        assert hit_counter.snapshot().get(code) == 1
 
     async def test_unknown_code_is_negatively_cached(self, http, fake_redis) -> None:
         """穿透治理的接口层验证：第二次访问不再回源。"""

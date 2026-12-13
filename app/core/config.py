@@ -91,6 +91,18 @@ class Settings(BaseSettings):
     # 现在先用开关把它从压测里摘出去，避免 1:1 的 Redis 写干扰对比。
     hits_record_enabled: bool = True
 
+    # ---- 访问统计聚合（Week 6）-------------------------------------------
+    # 进程内缓冲按这个周期落库。小 = 延迟低、DB 写多；大 = 反之。
+    stats_flush_interval_seconds: float = 5.0
+    # 缓冲键数超过它触发提前落库（防内存被大量不同短码撑爆）
+    stats_max_codes: int = 10_000
+    # 攒够这么多个不同短码就落库（相对按时间更灵敏）
+    stats_flush_threshold: int = 1_000
+    # 定时清理任务周期（孤儿统计行的回收）
+    stats_cleanup_interval_seconds: float = 3600.0
+    # 统计保留天数：超过这么久没被访问的统计行会被清理任务删掉
+    stats_retention_days: int = 90
+
     @property
     def mysql_dsn(self) -> str:
         return (
