@@ -21,7 +21,7 @@ curl -X POST http://101.200.80.105/api/shorten \
 - [x] Week 0：环境与工程骨架
 - [x] Week 1-2：基础功能跑通（生成 + 302 跳转，**已部署上线**）
 - [x] Week 3-4：Redis 缓存与三种缓存异常治理 → [技术笔记](docs/cache.md)
-- [ ] Week 5：压测与优化（Locust + py-spy，产出 QPS/P99 数据表）
+- [x] Week 5：压测与优化（Locust + py-spy + 多级缓存）→ [压测笔记](docs/bench.md)
 - [ ] Week 6：Celery 异步统计、批量聚合落库
 - [ ] Week 7：Prometheus + Grafana 可观测性
 - [ ] Week 8：测试、CI、README 终稿
@@ -94,6 +94,10 @@ docker load -i ~/shortlink-app.tar
 | 14 | Redis 是加速器不是数据源 | 所有 Redis 操作吞异常 + 降级查库；前置过滤器故障时必须**放行**（误杀真实链接比多查一次库严重得多） |
 | 15 | 写入路径主动覆盖负缓存 | 短码可预测，攻击者能提前把 404 预埋到未生成的号上；新建链接必须覆盖而非等自然过期 |
 | 16 | uvloop 只做开关不预设结论 | 实测 QPS 无提升、P99 从 82ms 降到 46ms（两轮复现）；只报 QPS 会得出错误结论 |
+| 17 | 多级缓存：L1 只存正结果 | 负缓存进各 worker 的进程内存无法跨进程失效，新建链接会被别的 worker 判 404——正确性事故；Redis 层负缓存共享无此问题 |
+| 18 | store() 只预热 L2，不预热 L1 | 预热 L1 会短路逻辑过期的 stale 检测（测试抓出的回归）：旧值在 L1 TTL 内一直"合法"，后台刷新轮不到发生 |
+| 19 | 跳转路径惰性开 session | py-spy 火焰图显示 Session.__init__ 占热路径 ~7%，但 >96% 请求被 L1/L2 挡住用不到 session；依赖注入惯用法给热路径让路 |
+| 20 | 连接池 10+20 → 20+40 | L1 上线后回源变成突发，100 并发冷启动 miss 打穿 30 连接上限；MySQL max_connections=151，单 worker 60 连接占 40%。这是"L1 → 突发 → 池耗尽 → 调大"全链路的最后一环 |
 
 ## 部署踩坑记录（都是真实事故，面试可直接讲）
 
@@ -109,8 +113,21 @@ docker load -i ~/shortlink-app.tar
 ## 压测数据表
 
 > 本机实测（16 核 / 7.5G WSL2，MySQL 8.4 + Redis 7.4 在 Docker 内），
-> **不是**云服务器数据。完整分析与复现命令见 [docs/cache.md](docs/cache.md)。
-> Week 5 会用 Locust + py-spy 重做一遍并补本地 LRU。
+> **不是**云服务器数据。完整分析与复现命令见 [docs/cache.md](docs/cache.md)（Week 3-4）
+> 与 [docs/bench.md](docs/bench.md)（Week 5，Locust 端到端 + py-spy）。
+
+### Week 5：Locust 端到端（100 并发 / Zipf 热点分布 / 30s 每档）
+
+| 优化步骤 | QPS | P50 (ms) | P99 (ms) | 失败 | 配置 |
+|---|---|---|---|---|---|
+| 基线（无缓存） | 501 | 80 | 770 | 0 | 池 10+20 |
+| + Redis Cache Aside（逻辑过期） | 998 | 56 | 140 | 0 | 池 10+20 |
+| + 进程内 L1 LRU | 1104 | 39 | 140 | 0 | 池 10+20 |
+| + 惰性 session（py-spy 发现） | 455 | — | — | 220/14858 | 池 10+20 **打穿** |
+| + 连接池 20+40 | **1449** | **26** | **88** | 0 | 全优化 |
+
+因果链比表格更重要：**加 L1 → 回源变成突发 → 突发打穿连接池 → 池调大 → QPS 翻倍**。
+L1 命中率 96.9%（34800/35877），Redis 挂掉时热点照常服务（降级不掉速）。
 
 ### 进程内对照（100 并发，每轮 4000 请求，50 个热点短码）
 
@@ -119,7 +136,7 @@ docker load -i ~/shortlink-app.tar
 | 基线（无缓存） | 1583 | 53.9 | 334 | 4000 | 每个请求都查库 |
 | + Redis Cache Aside | 4003 | 13.4 | 299 | 99 | 命中率 97.5% |
 | + 水位前置过滤 | 5831 | 13.9 | 113 | 100 | 尾延迟明显改善 |
-| + 本地 LRU | - | - | - | - | Week 5 |
+| + 本地 L1 LRU | — | — | — | — | 见上表 Locust 端到端数据 |
 
 ### 击穿策略对比（100 并发打同一热点，1000 请求）
 
@@ -165,8 +182,19 @@ uvloop 提升的是尾延迟（P99 82→46ms，两轮复现），不是吞吐。
 
 ```bash
 docker compose up -d && uv run alembic upgrade head
-uv run python -m scripts.bench_cache   # 进程内：策略 × 三种异常
-uv run python -m scripts.bench_http    # HTTP 层：uvloop / 策略对比
+uv run python -m scripts.seed_bench --count 2000   # 压测数据准备
+uv run python -m scripts.bench_cache               # 进程内：策略 × 三种异常
+uv run python -m scripts.bench_http                # HTTP 层：uvloop / 策略对比
+
+# Locust 端到端（Week 5 正式基线，详细步骤见 docs/bench.md）：
+CACHE_ENABLED=true CACHE_STRATEGY=logical_expire LOCAL_CACHE_MAXSIZE=10000 \
+  DB_POOL_SIZE=20 DB_MAX_OVERFLOW=40 HITS_RECORD_ENABLED=false \
+  PORT=8002 uv run python -m app.runtime &
+SCENARIO=read_hot uv run locust -f scripts/locustfile.py --headless \
+  -u 100 -r 20 -t 30s -H http://localhost:8002 --csv out
+
+# py-spy 火焰图（压测进行中另开窗口）：
+uv run py-spy record --pid <pid> --duration 15 --rate 100 --format speedscope -o profile.json
 ```
 
 ## 项目结构
@@ -183,6 +211,7 @@ shortlink/
 │   ├── services/base62.py        #   Base62 编解码 + 格式校验
 │   ├── services/idgen.py         #   号段式发号器（内存发号，耗尽才碰 DB）
 │   ├── services/cache.py         #   Cache Aside + 互斥锁/逻辑过期 + 熔断降级
+│   ├── services/local_lru.py     #   L1 进程内 LRU（TTL + 惰性过期 + 分层统计）
 │   ├── services/prefilter.py     #   穿透前置过滤：水位守卫 + 布隆（对比实现）
 │   ├── services/shortlink_service.py  # 三级过滤的编排
 │   ├── runtime.py                #   启动入口（BENCH_LOOP=asyncio|uvloop）
@@ -192,7 +221,9 @@ shortlink/
 │   └── versions/                 #   建表 → 号段种子 → 短码排序规则
 ├── scripts/bench_cache.py        #   进程内对照压测：策略 × 三种缓存异常
 ├── scripts/bench_http.py         #   HTTP 层压测：uvloop / 策略对比
-├── tests/                        # 91 个测试（缓存/穿透/编排/接口，SQLite+fakeredis 替身）
+├── scripts/locustfile.py         #   Locust 压测（Zipf 热点分布、多场景）
+├── scripts/seed_bench.py         #   压测数据准备（可复现的热点结构）
+├── tests/                        # 117 个测试（缓存/穿透/L1/编排/接口，SQLite+fakeredis 替身）
 ├── deploy/nginx.conf             # 反代、gzip、XFF 透传、keepalive
 ├── scripts/deploy.sh             # 服务器幂等部署（支持 SKIP_BUILD=1）
 ├── Dockerfile                    # 多阶段构建，非 root uid 10001，内置 HEALTHCHECK

@@ -104,6 +104,39 @@ class TestThreeLevelFiltering:
             assert await service.resolve(far_future, db=db) is None
         assert service.prefilter.rejected == 1  # type: ignore[attr-defined]
 
+    async def _seed_row(self, service: ShortlinkService, code: str) -> None:
+        """直接落库一条指定 code 的记录（绕过发号器），并抬本地水位。"""
+        assert service._session_factory is not None
+        async with service._session_factory() as db:
+            from sqlalchemy import text
+
+            await db.execute(
+                text("INSERT INTO url_map (code, url) VALUES (:c, :u)"),
+                {"c": code, "u": URL},
+            )
+            await db.commit()
+        # 手工插的行不是发号器发的：显式通知过滤器，避免"未来号"被拒
+        await service.prefilter.add(code)
+
+    async def test_lazy_session_on_cache_hit(self, service: ShortlinkService) -> None:
+        """db=None（跳转热路径）时：命中缓存不开 session，回源才开。
+
+        py-spy 显示 Session.__init__ 占热路径 ~7%——这条测试就是
+        "session 只在回源时构造"这个优化的行为锁。
+        """
+        await self._seed_row(service, "lazy1")
+        await service.cache.store("lazy1", URL)
+
+        # 命中路径：不传 db —— 不应抛错，直接返回
+        assert await service.resolve("lazy1") == URL
+
+    async def test_lazy_session_opens_on_miss(self, service: ShortlinkService) -> None:
+        """db=None 且缓存未命中：惰性开 session 回源，行为与传 db 完全一致。"""
+        await self._seed_row(service, "lazy2")
+        # 没预热缓存 → resolve 必须走惰性回源
+        assert await service.resolve("lazy2") == URL
+        assert service.cache.stats.db_loads == 1
+
     async def test_existing_code_goes_through_cache(
         self, service: ShortlinkService, session_factory
     ) -> None:

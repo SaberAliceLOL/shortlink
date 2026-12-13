@@ -18,6 +18,7 @@ dependencies = [
     # 本地 venv 恰好有残留下来的包才没暴露，容器里一跑就 500。
     # 所以在真正的驱动 PyMySQL 上声明 extra，不依赖上层包转发。
     "pymysql[rsa]>=1.1",
+    "locust>=2.48.0",
 ]
 
 [dependency-groups]
@@ -30,6 +31,7 @@ dev = [
     "httpx>=0.28",
     "aiosqlite>=0.22.1",
     "fakeredis[lua]>=2.40.0",
+    "py-spy>=0.4.4",
 ]
 
 [tool.black]

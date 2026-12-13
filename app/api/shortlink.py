@@ -65,7 +65,6 @@ async def shorten(
 @router.get("/{code}", response_class=RedirectResponse, status_code=status.HTTP_302_FOUND)
 async def redirect(
     code: str,
-    db: AsyncSession = Depends(get_db),
     service: ShortlinkService = Depends(get_shortlink_service),
 ) -> RedirectResponse:
     # 廉价防御：格式非法的 code 连存储都不碰（设计文档 D4）。
@@ -76,7 +75,11 @@ async def redirect(
     if not is_valid_code(code):
         raise HTTPException(status_code=404, detail="not found")
 
-    url = await service.resolve(code, db=db)
+    # 不注入 db 依赖：py-spy 火焰图显示 Session.__init__ + IdentityMap.__init__
+    # 占热路径 ~7%，而 >96% 的请求被 L1/L2 挡住根本用不到 session。
+    # resolve(db=None) 内部在真正回源时才惰性开 session——
+    # 典型的"依赖注入惯用法"给"热路径"让路的取舍。
+    url = await service.resolve(code)
     if url is None:
         raise HTTPException(status_code=404, detail="not found")
 

@@ -29,6 +29,7 @@ class ShortlinkService:
         prefilter: Prefilter,
         *,
         record_hits: bool = True,
+        session_factory: async_sessionmaker[AsyncSession] | None = None,
     ) -> None:
         # 公开而非私有：压测脚本与运维视角都需要看/操作这两层
         # （重置熔断、刷新水位、读命中率）。把它们藏成 _cache 只会逼调用方
@@ -36,6 +37,8 @@ class ShortlinkService:
         self.cache = cache
         self.prefilter = prefilter
         self._record_hits = record_hits
+        # 惰性回源用：resolve(db=None) 时进入回源才开 session（见 resolve 注释）
+        self._session_factory = session_factory
 
     @classmethod
     def build(
@@ -56,7 +59,12 @@ class ShortlinkService:
         cache_kwargs = {} if wall_clock is None else {"wall_clock": wall_clock}
         cache = ShortlinkCache(redis, settings, **cache_kwargs)
         prefilter = build_prefilter(redis, session_factory, settings, biz_tag=biz_tag)
-        return cls(cache, prefilter, record_hits=settings.hits_record_enabled)
+        return cls(
+            cache,
+            prefilter,
+            record_hits=settings.hits_record_enabled,
+            session_factory=session_factory,
+        )
 
     async def create(self, url: str, db: AsyncSession, idgen: SegmentIDGen) -> str:
         """生成短码并落库，返回 code。异常向上抛给路由处理。"""
@@ -72,17 +80,32 @@ class ShortlinkService:
         await self.cache.store(code, url)
         return code
 
-    async def resolve(self, code: str, db: AsyncSession) -> str | None:
+    async def resolve(self, code: str, db: AsyncSession | None = None) -> str | None:
         """返回长链；确实不存在时返回 None。
 
         三级过滤，越靠前越便宜：
           1. 水位/布隆：纯内存或一次位图读，命中即 404，不碰 DB
           2. 缓存：负缓存直接 404，正缓存直接返回
           3. 回源：只有这里才碰 MySQL
+
+        db 可为 None（跳转热路径的省法）：绝大多数请求被前两级挡住，
+        根本轮不到碰 MySQL。只在真的要回源时才开 session——
+        py-spy 火焰图显示 Session.__init__/IdentityMap.__init__ 占热路径 ~7%，
+        为 4% 的回源请求给 100% 的请求付 session 构造成本，不值。
         """
         if await self.prefilter.is_definitely_absent(code):
             return None
 
+        if db is not None:
+            return await self._resolve_with_session(code, db)
+
+        # 惰性路径：进入回源才开 session。AsyncSessionLocal 从装配时注入，
+        # 测试用 build() 时指向 SQLite 替身，不受生产模块导入影响。
+        assert self._session_factory is not None
+        async with self._session_factory() as lazy_db:
+            return await self._resolve_with_session(code, lazy_db)
+
+    async def _resolve_with_session(self, code: str, db: AsyncSession) -> str | None:
         async def load() -> str | None:
             row = await db.get(UrlMap, code)
             return None if row is None else row.url
